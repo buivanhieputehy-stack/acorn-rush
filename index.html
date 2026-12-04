@@ -1,0 +1,728 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Acorn Rush</title>
+<!-- Telegram Mini App: Web App JS API (no-op outside Telegram) -->
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script>
+  if (window.Telegram && Telegram.WebApp) {
+    try {
+      Telegram.WebApp.ready();
+      Telegram.WebApp.expand();
+      if (Telegram.WebApp.setHeaderColor) Telegram.WebApp.setHeaderColor('#1d2b1a');
+      if (Telegram.WebApp.setBackgroundColor) Telegram.WebApp.setBackgroundColor('#1d2b1a');
+    } catch (e) { /* not running inside Telegram */ }
+  }
+</script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; padding: 0; background: #1d2b1a; height: 100%; overflow: hidden; }
+  body {
+    display: flex; align-items: center; justify-content: center;
+    /* CrazyGames technical req: prevent double-tap zoom / text selection on mobile */
+    -webkit-user-select: none; -moz-user-select: none; -ms-user-select: none; user-select: none;
+    -webkit-tap-highlight-color: transparent; touch-action: none;
+  }
+  /* Keep the 1920x1080 (16:9) canvas undistorted on any screen, incl. portrait phones:
+     fit inside the viewport while preserving aspect ratio (letterbox on the dark background). */
+  #game-wrap { width: min(100vw, 177.78vh); aspect-ratio: 16 / 9; }
+  canvas { display: block; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<div id="game-wrap"><canvas id="game" width="1920" height="1080"></canvas></div>
+<script>
+'use strict';
+// ---------------------------------------------------------------------------
+// CrazyGames SDK v3 integration (safe wrapper)
+// Docs: https://docs.crazygames.com/sdk/intro/ , https://docs.crazygames.com/sdk/game/ ,
+//       https://docs.crazygames.com/sdk/video-ads/
+// - SDK only works on crazygames.com and localhost; on other origins its
+//   environment is "disabled" and calls throw. Every call here is guarded
+//   (ready flag + environment check + try/catch), so the game runs exactly
+//   the same when opened locally / offline / without the SDK script.
+// - v3 names: game.loadingStart()/loadingStop() (v2 called them
+//   sdkGameLoadingStart()/sdkGameLoadingStop()). We call the v3 names and
+//   fall back to the v2 names if they are ever the ones present.
+// ---------------------------------------------------------------------------
+const CG = {
+  ready: false,
+  loadingStarted: false,
+  pendingStop: false,
+  stopSent: false,
+  async init() {
+    try {
+      const sdk = window.CrazyGames && window.CrazyGames.SDK;
+      if (!sdk || typeof sdk.init !== 'function') return; // SDK absent (offline/local file)
+      await sdk.init();
+      if (sdk.environment === 'disabled') return; // not on CrazyGames/localhost
+      this.ready = true;
+      this.loadingStart();
+      // The first frame may already have fired loadingStop() before the SDK
+      // finished init (async race) — if so, deliver it now, AFTER
+      // loadingStart, so the QA order is loadingStart -> loadingStop.
+      if (this.pendingStop) { this.pendingStop = false; this.loadingStop(); }
+    } catch (e) { /* SDK unavailable: play without it */ }
+  },
+  _game() {
+    if (!this.ready) return null;
+    try { return window.CrazyGames.SDK.game || null; } catch (e) { return null; }
+  },
+  loadingStart() {
+    const g = this._game(); if (!g || this.loadingStarted) return;
+    this.loadingStarted = true;
+    try { if (typeof g.loadingStart === 'function') g.loadingStart();
+          else if (typeof g.sdkGameLoadingStart === 'function') g.sdkGameLoadingStart(); } catch (e) {}
+  },
+  // Called once, after the first frame is on screen: loading is finished.
+  loadingStop() {
+    if (this.stopSent) return;
+    const g = this._game();
+    if (!g) { this.pendingStop = true; return; } // SDK not ready yet: queue it
+    this.stopSent = true;
+    this.loadingStarted = false;
+    try { if (typeof g.loadingStop === 'function') g.loadingStop();
+          else if (typeof g.sdkGameLoadingStop === 'function') g.sdkGameLoadingStop(); } catch (e) {}
+  },
+  gameplayStart() {
+    const g = this._game(); if (!g) return;
+    try { g.gameplayStart(); } catch (e) {}
+  },
+  gameplayStop() {
+    const g = this._game(); if (!g) return;
+    try { g.gameplayStop(); } catch (e) {}
+  },
+  happytime() {
+    const g = this._game(); if (!g) return;
+    try { if (typeof g.happytime === 'function') g.happytime(); } catch (e) {}
+  },
+  // Midgame ad hook — ONLY called at a natural break (game over screen, game
+  // already stopped). Never during gameplay. The SDK itself enforces the
+  // max-1-per-3-minutes frequency and, in Basic Launch / adblock / unfilled
+  // cases, returns adError, which we handle by simply doing nothing: the
+  // game-over screen stays fully usable. This game has no audio, so there
+  // is nothing to mute/unmute around the ad.
+  requestMidgameAd() {
+    if (!this.ready) return;
+    try {
+      const ad = window.CrazyGames.SDK.ad;
+      if (!ad || typeof ad.requestAd !== 'function') return;
+      ad.requestAd('midgame', {
+        adStarted: () => {},
+        adFinished: () => {},
+        adError: () => {},
+      });
+    } catch (e) {}
+  },
+  // Rewarded ad hook — intentionally NOT wired to any button yet.
+  // To use it later, call CG.requestRewardedAd(onReward) from an explicit,
+  // optional user button on the game-over screen; only grant the reward in
+  // adFinished, never in adError (docs.crazygames.com/requirements/ads).
+  requestRewardedAd(onReward) {
+    if (!this.ready) return;
+    try {
+      const ad = window.CrazyGames.SDK.ad;
+      if (!ad || typeof ad.requestAd !== 'function') return;
+      ad.requestAd('rewarded', {
+        adStarted: () => {},
+        adFinished: () => { if (typeof onReward === 'function') onReward(); },
+        adError: () => {},
+      });
+    } catch (e) {}
+  },
+};
+CG.init();
+
+// Acorn Rush — a squirrel dashes through 3 maps.
+// One button (SPACE / click / tap) to jump. Grab acorns, dodge rocks
+// and logs. Each map lasts 60 seconds: survive a map to advance to a
+// new, harder scene (3 maps, 180 seconds total). Clear map 3 to win
+// the run; one crash ends it. Built from a single prompt.
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = 1920, H = 1080;
+const GROUND_Y = 880;
+const DEMO = new URLSearchParams(location.search).has('demo');
+
+// --- 3-map stage system ---------------------------------------------------
+// Each map lasts 60 seconds. Surviving a map advances to the next scene
+// with a higher base speed and denser obstacles. Clearing map 3 wins the
+// run (full clear). Map changes are NOT a game break: no gameplayStop and
+// no ad there — those fire only when the run truly ends.
+const STAGES = [
+  { // Map 1 — green meadow, day
+    name: 'Green Meadow', base: 520, ramp: 90, spawnMin: 1.0, spawnRange: 0.8,
+    pal: { sky0:[126,200,247], sky1:[191,230,251], sky2:[255,233,184],
+           hills:[143,201,126], ground:[93,162,68], groundEdge:[76,138,56],
+           grass:[63,122,46], decor:[255,143,179], cloud:[255,255,255] },
+  },
+  { // Map 2 — autumn forest, orange
+    name: 'Autumn Forest', base: 660, ramp: 90, spawnMin: 0.85, spawnRange: 0.65,
+    pal: { sky0:[247,178,103], sky1:[252,213,160], sky2:[255,232,194],
+           hills:[217,142,74], ground:[150,94,40], groundEdge:[122,74,30],
+           grass:[94,58,24], decor:[255,209,102], cloud:[255,244,224] },
+  },
+  { // Map 3 — dusk peaks, twilight / moon / stars (fastest, densest)
+    name: 'Dusk Peaks', base: 800, ramp: 100, spawnMin: 0.72, spawnRange: 0.6,
+    pal: { sky0:[46,42,94], sky1:[122,74,138], sky2:[232,140,160],
+           hills:[74,58,110], ground:[61,90,58], groundEdge:[48,72,46],
+           grass:[36,54,34], decor:[196,160,255], cloud:[210,200,230] },
+  },
+];
+const MAP_SECONDS = 60;
+
+const state = {
+  mode: 'ready', // ready | playing | over
+  t: 0,          // seconds since run started (total, up to 180)
+  stage: 0,      // current map, 0-based (0 = map 1)
+  stageT: 0,     // seconds spent in the current map
+  timeLeft: MAP_SECONDS, // seconds left in the current map
+  score: 0,
+  acorns: 0,
+  speed: 520,    // px per second, from the current stage's table
+  dist: 0,
+  best: 0,
+  cleared: false, // true only when map 3 was survived (full clear)
+  overT: 0,      // demo mode: seconds spent on the game-over screen
+  bannerT: 0,    // seconds left to show the "MAP n" transition banner
+  fadeFrom: 0,   // palette index we are crossfading from
+  fadeT: 99,     // seconds since the last map change (large = no fade)
+};
+
+const squirrel = {
+  x: 320, y: GROUND_Y, vy: 0, w: 110, h: 96,
+  onGround: true, squash: 0, runPhase: 0,
+};
+
+let obstacles = []; // {x, kind: 'rock'|'log', w, h, passed}
+let acornList = []; // {x, y, taken, bob}
+let clouds = [];
+let hills = [];
+let spawnTimer = 0;
+let acornTimer = 0;
+
+function reset() {
+  state.mode = 'playing';
+  state.t = 0; state.stage = 0; state.stageT = 0; state.timeLeft = MAP_SECONDS;
+  state.score = 0; state.acorns = 0;
+  state.speed = STAGES[0].base; state.dist = 0; state.overT = 0;
+  state.cleared = false; state.bannerT = 0; state.fadeFrom = 0; state.fadeT = 99;
+  squirrel.y = GROUND_Y; squirrel.vy = 0; squirrel.onGround = true;
+  obstacles = []; acornList = []; spawnTimer = 3.0; acornTimer = 0.4; // warm-up: ~3s of free running (acorns only) before the first obstacle spawns
+  CG.gameplayStart(); // player entered a playable state (also ends initial-download measurement)
+}
+
+// Survived the current map: move to the next scene. The field is cleared
+// so the speed-up is fair, a banner announces the new map, and the
+// palette crossfades. Deliberately NO gameplayStop / ad here — the run
+// is still going; those fire only in onGameOver().
+function advanceStage() {
+  state.fadeFrom = state.stage;
+  state.stage++;
+  state.stageT = 0;
+  state.timeLeft = MAP_SECONDS;
+  state.fadeT = 0;
+  state.bannerT = 2.2;
+  obstacles = [];
+  spawnTimer = 0.9; // grace beat before the denser map starts spawning
+  CG.happytime();   // a milestone moment, not a break
+}
+
+// The run truly ends here — and only here: a crash, or clearing map 3.
+function onGameOver(cleared) {
+  if (state.mode === 'over') return;
+  state.mode = 'over';
+  state.cleared = !!cleared;
+  state.best = Math.max(state.best, state.score);
+  CG.gameplayStop();       // every game break must report gameplayStop
+  CG.requestMidgameAd();   // natural break only; SDK enforces frequency, errors are no-ops
+}
+
+function jump() {
+  if (state.mode === 'ready') { reset(); return; }
+  if (state.mode === 'over') { reset(); return; }
+  if (squirrel.onGround) {
+    squirrel.vy = -1250;
+    squirrel.onGround = false;
+    squirrel.squash = -0.18;
+  }
+}
+
+function spawnObstacle() {
+  const kind = Math.random() < 0.55 ? 'rock' : 'log';
+  const w = kind === 'rock' ? 90 + Math.random() * 60 : 120 + Math.random() * 50;
+  const h = kind === 'rock' ? 95 + Math.random() * 55 : 70;
+  obstacles.push({ x: W + 80, kind, w, h, passed: false });
+}
+
+function spawnAcorn() {
+  // Keep acorns inside the squirrel's jump arc (apex ~205 px) so the
+  // demo driver — and a player — can actually reach them.
+  const y = GROUND_Y - 110 - Math.random() * 170;
+  acornList.push({ x: W + 60, y, taken: false, bob: Math.random() * 6.28 });
+}
+
+function update(dt) {
+  // Demo mode runs itself back after a death, so a capture keeps rolling.
+  if (DEMO && state.mode === 'over') {
+    state.overT += dt;
+    if (state.overT > 1.2) reset();
+    return;
+  }
+  if (state.mode !== 'playing') return;
+  state.t += dt;
+  state.stageT += dt;
+  state.fadeT += dt;
+  if (state.bannerT > 0) state.bannerT -= dt;
+  state.timeLeft = Math.max(0, MAP_SECONDS - state.stageT);
+  const st = STAGES[state.stage];
+  state.speed = st.base + st.ramp * Math.min(1, state.stageT / MAP_SECONDS);
+  state.dist += state.speed * dt;
+  state.score = Math.floor(state.dist / 40) + state.acorns * 50;
+
+  // Squirrel physics.
+  squirrel.vy += 3400 * dt;
+  squirrel.y += squirrel.vy * dt;
+  if (squirrel.y >= GROUND_Y) {
+    squirrel.y = GROUND_Y; squirrel.vy = 0;
+    if (!squirrel.onGround) squirrel.squash = 0.22;
+    squirrel.onGround = true;
+  }
+  squirrel.squash *= Math.pow(0.001, dt);
+  squirrel.runPhase += dt * (squirrel.onGround ? 14 : 4);
+
+  // Spawning (interval shrinks per map: denser obstacles when harder).
+  spawnTimer -= dt;
+  if (spawnTimer <= 0) {
+    spawnObstacle();
+    spawnTimer = st.spawnMin + Math.random() * st.spawnRange;
+  }
+  acornTimer -= dt;
+  if (acornTimer <= 0) {
+    spawnAcorn();
+    acornTimer = 0.5 + Math.random() * 0.6;
+  }
+
+  // Move world.
+  for (const o of obstacles) o.x -= state.speed * dt;
+  for (const a of acornList) { a.x -= state.speed * dt; a.bob += dt * 5; }
+  obstacles = obstacles.filter(o => o.x + o.w > -100);
+  acornList = acornList.filter(a => a.x > -80 && !a.taken);
+
+  // Demo driver: jump only inside the window where the whole obstacle
+  // (front AND rear edge, plus the hitbox margins) passes while the
+  // squirrel is above the obstacle's own height — the jump's height
+  // curve gives a per-height window, so tall rocks get an earlier jump
+  // than low logs. Also hop for a reachable acorn when nothing is near.
+  if (DEMO) {
+    let nearestGap = Infinity;
+    for (const o of obstacles) {
+      const gap = o.x - (squirrel.x + squirrel.w * 0.6);
+      if (gap > 0 && gap < nearestGap) nearestGap = gap;
+      // Height curve: 1250t - 1700t^2 > o.h - 6 while t in (tLow, tHigh).
+      const disc = Math.sqrt(1250 * 1250 - 4 * 1700 * (o.h - 6));
+      const tLow = (1250 - disc) / 3400;
+      const tHigh = (1250 + disc) / 3400;
+      if (gap > 26 + tLow * state.speed &&
+          (gap + o.w + 48) < (tHigh - 0.03) * state.speed &&
+          squirrel.onGround) jump();
+    }
+    if (squirrel.onGround && nearestGap > 650) {
+      for (const a of acornList) {
+        const gap = a.x - squirrel.x;
+        if (!a.taken && gap > 60 && gap < 260 && a.y > GROUND_Y - 280) { jump(); break; }
+      }
+    }
+  }
+
+  // Collisions.
+  const sx = squirrel.x + 18, sw = squirrel.w - 36;
+  const sy = squirrel.y - squirrel.h + 14, sh = squirrel.h - 14;
+  for (const o of obstacles) {
+    const oy = GROUND_Y - o.h;
+    if (sx < o.x + o.w - 8 && sx + sw > o.x + 8 && sy < oy + o.h && sy + sh > oy + 6) {
+      onGameOver();
+      return;
+    }
+    if (!o.passed && o.x + o.w < squirrel.x) { o.passed = true; }
+  }
+  for (const a of acornList) {
+    const ay = a.y + Math.sin(a.bob) * 8;
+    if (!a.taken && sx < a.x + 34 && sx + sw > a.x - 34 &&
+        sy < ay + 34 && sy + sh > ay - 34) {
+      a.taken = true; state.acorns++;
+    }
+  }
+
+  // Map timer ran out: advance to the next map, or — on map 3 — the run
+  // is a full clear and ends here.
+  if (state.stageT >= MAP_SECONDS) {
+    if (state.stage < STAGES.length - 1) advanceStage();
+    else { onGameOver(true); return; }
+  }
+}
+
+// ---------- drawing ----------
+
+// Palette for the current frame: crossfades from the previous map's
+// palette to the current one over ~1.2 s after a map change.
+function mixPal() {
+  const to = STAGES[state.stage].pal;
+  if (state.fadeT >= 1.2 || state.fadeFrom === state.stage) return to;
+  const from = STAGES[state.fadeFrom].pal;
+  const k = Math.min(1, state.fadeT / 1.2);
+  const out = {};
+  for (const key of Object.keys(to)) {
+    out[key] = from[key].map((v, i) => Math.round(v + (to[key][i] - v) * k));
+  }
+  return out;
+}
+function rgb(c) { return `rgb(${c[0]},${c[1]},${c[2]})`; }
+// Weight (0..1) of map 3's night sky in the current palette mix — drives
+// moon/stars fading in and the sun fading out.
+function nightWeight() {
+  if (state.fadeT >= 1.2 || state.fadeFrom === state.stage) return state.stage === 2 ? 1 : 0;
+  const k = Math.min(1, state.fadeT / 1.2);
+  const wFrom = state.fadeFrom === 2 ? 1 : 0, wTo = state.stage === 2 ? 1 : 0;
+  return wFrom + (wTo - wFrom) * k;
+}
+// Deterministic star field for map 3.
+const STARS = [];
+for (let i = 0; i < 90; i++) {
+  STARS.push({ x: (i * 733) % W, y: (i * 389) % 520, r: 1 + (i % 3), ph: i * 1.7 });
+}
+
+function drawBackground() {
+  const pal = mixPal();
+  const night = nightWeight();
+  // Sky.
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, rgb(pal.sky0));
+  sky.addColorStop(0.55, rgb(pal.sky1));
+  sky.addColorStop(1, rgb(pal.sky2));
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, W, H);
+
+  // Stars (map 3, twinkling).
+  if (night > 0) {
+    for (const star of STARS) {
+      const tw = 0.55 + 0.45 * Math.sin(state.t * 2.4 + star.ph);
+      ctx.fillStyle = `rgba(255,255,240,${(night * tw).toFixed(3)})`;
+      ctx.beginPath(); ctx.arc(star.x, star.y, star.r, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+  // Sun (fades out as night falls).
+  if (night < 1) {
+    ctx.fillStyle = `rgba(255,217,77,${(1 - night).toFixed(3)})`;
+    ctx.beginPath(); ctx.arc(1640, 170, 86, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = `rgba(255,217,77,${(0.35 * (1 - night)).toFixed(3)})`;
+    ctx.beginPath(); ctx.arc(1640, 170, 130, 0, Math.PI * 2); ctx.fill();
+  }
+  // Moon (map 3).
+  if (night > 0) {
+    ctx.fillStyle = `rgba(240,238,220,${night.toFixed(3)})`;
+    ctx.beginPath(); ctx.arc(1640, 170, 70, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = `rgba(200,198,185,${(0.6 * night).toFixed(3)})`;
+    ctx.beginPath(); ctx.arc(1618, 152, 13, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(1662, 190, 10, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // Clouds.
+  ctx.fillStyle = rgb(pal.cloud);
+  ctx.globalAlpha = 0.92 * (1 - night * 0.55);
+  for (const c of clouds) {
+    ctx.beginPath();
+    ctx.arc(c.x, c.y, 42, 0, Math.PI * 2);
+    ctx.arc(c.x + 48, c.y - 16, 36, 0, Math.PI * 2);
+    ctx.arc(c.x + 96, c.y, 40, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // Far hills / peaks.
+  ctx.fillStyle = rgb(pal.hills);
+  ctx.beginPath(); ctx.moveTo(0, 760);
+  for (const h of hills) ctx.lineTo(h.x, h.y);
+  ctx.lineTo(W, 760); ctx.lineTo(W, H); ctx.lineTo(0, H); ctx.closePath(); ctx.fill();
+
+  // Ground.
+  ctx.fillStyle = rgb(pal.ground);
+  ctx.fillRect(0, GROUND_Y, W, H - GROUND_Y);
+  ctx.fillStyle = rgb(pal.groundEdge);
+  ctx.fillRect(0, GROUND_Y, W, 14);
+  // Grass tufts scrolling by.
+  ctx.strokeStyle = rgb(pal.grass); ctx.lineWidth = 5; ctx.lineCap = 'round';
+  const off = (state.dist * 1.0) % 140;
+  for (let x = -off; x < W; x += 140) {
+    ctx.beginPath();
+    ctx.moveTo(x, GROUND_Y + 46); ctx.lineTo(x - 12, GROUND_Y + 22);
+    ctx.moveTo(x + 18, GROUND_Y + 46); ctx.lineTo(x + 30, GROUND_Y + 24);
+    ctx.stroke();
+  }
+  // Flowers / ground decor (colour follows the map palette).
+  const foff = (state.dist * 1.0) % 340;
+  for (let x = 120 - foff; x < W; x += 340) {
+    ctx.fillStyle = rgb(pal.decor);
+    for (let pIdx = 0; pIdx < 5; pIdx++) {
+      const a = pIdx * Math.PI * 2 / 5;
+      ctx.beginPath();
+      ctx.arc(x + Math.cos(a) * 9, GROUND_Y + 78 + Math.sin(a) * 9, 6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#ffd94d';
+    ctx.beginPath(); ctx.arc(x, GROUND_Y + 78, 6, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+function drawBanner() {
+  if (state.bannerT <= 0 || state.mode !== 'playing') return;
+  const a = Math.min(1, state.bannerT / 0.5, (2.2 - state.bannerT) / 0.3 + 0.2);
+  ctx.save();
+  ctx.globalAlpha = Math.max(0, Math.min(1, a));
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(25,20,25,0.55)';
+  ctx.beginPath(); ctx.roundRect(W / 2 - 460, 120, 920, 120, 24); ctx.fill();
+  ctx.fillStyle = '#ffd94d';
+  ctx.font = '700 62px "JetBrains Mono", monospace';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('MAP ' + (state.stage + 1) + ' \u00B7 ' + STAGES[state.stage].name, W / 2, 182);
+  ctx.restore();
+  ctx.textAlign = 'left';
+}
+
+function drawSquirrel() {
+  const x = squirrel.x, ground = squirrel.y;
+  const sq = 1 + squirrel.squash;
+  const legSwing = squirrel.onGround ? Math.sin(squirrel.runPhase) * 14 : 8;
+  ctx.save();
+  ctx.translate(x + 55, ground);
+  ctx.scale(2 - sq > 0 ? 1 / Math.sqrt(sq) : 1, sq);
+
+  // Tail.
+  ctx.fillStyle = '#c96a2e';
+  ctx.beginPath();
+  ctx.moveTo(-18, -58);
+  ctx.quadraticCurveTo(-95, -120, -72, -30);
+  ctx.quadraticCurveTo(-58, -8, -18, -18);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#f4e3c2';
+  ctx.beginPath();
+  ctx.moveTo(-30, -62);
+  ctx.quadraticCurveTo(-78, -104, -62, -42);
+  ctx.quadraticCurveTo(-52, -24, -30, -30);
+  ctx.closePath(); ctx.fill();
+
+  // Back leg + front leg.
+  ctx.fillStyle = '#a34d16';
+  ctx.beginPath(); ctx.ellipse(-16, -12, 20, 12, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(22 + legSwing * 0.4, -10, 16, 10, 0, 0, Math.PI * 2); ctx.fill();
+
+  // Body.
+  ctx.fillStyle = '#d97b2f';
+  ctx.beginPath(); ctx.ellipse(8, -48, 46, 40, -0.15, 0, Math.PI * 2); ctx.fill();
+  // Belly.
+  ctx.fillStyle = '#f7e8c8';
+  ctx.beginPath(); ctx.ellipse(20, -38, 26, 28, -0.15, 0, Math.PI * 2); ctx.fill();
+
+  // Head.
+  ctx.fillStyle = '#d97b2f';
+  ctx.beginPath(); ctx.arc(44, -82, 30, 0, Math.PI * 2); ctx.fill();
+  // Ears.
+  ctx.beginPath(); ctx.moveTo(28, -104); ctx.lineTo(24, -132); ctx.lineTo(44, -110); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(56, -108); ctx.lineTo(64, -134); ctx.lineTo(72, -106); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#f7e8c8';
+  ctx.beginPath(); ctx.moveTo(31, -106); ctx.lineTo(29, -124); ctx.lineTo(40, -110); ctx.closePath(); ctx.fill();
+  // Eye.
+  ctx.fillStyle = '#191419';
+  ctx.beginPath(); ctx.arc(54, -88, 5.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(56, -90, 2, 0, Math.PI * 2); ctx.fill();
+  // Nose + cheek.
+  ctx.fillStyle = '#7a3b12';
+  ctx.beginPath(); ctx.arc(74, -76, 5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(247,232,200,0.9)';
+  ctx.beginPath(); ctx.arc(62, -70, 7, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawAcorn(a) {
+  const y = a.y + Math.sin(a.bob) * 8;
+  ctx.save(); ctx.translate(a.x, y);
+  // Body.
+  ctx.fillStyle = '#b06a28';
+  ctx.beginPath();
+  ctx.moveTo(0, -30);
+  ctx.quadraticCurveTo(26, -6, 20, 16);
+  ctx.quadraticCurveTo(0, 34, -20, 16);
+  ctx.quadraticCurveTo(-26, -6, 0, -30);
+  ctx.fill();
+  // Cap.
+  ctx.fillStyle = '#7a4a1c';
+  ctx.beginPath(); ctx.ellipse(0, -20, 22, 12, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#5d3714';
+  ctx.beginPath(); ctx.moveTo(0, -46); ctx.lineTo(-5, -30); ctx.lineTo(5, -30); ctx.closePath(); ctx.fill();
+  // Shine.
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.beginPath(); ctx.ellipse(-9, -2, 5, 10, -0.3, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawObstacle(o) {
+  const y = GROUND_Y - o.h;
+  if (o.kind === 'rock') {
+    ctx.fillStyle = '#8d8d9a';
+    ctx.beginPath();
+    ctx.moveTo(o.x, GROUND_Y);
+    ctx.lineTo(o.x + 12, y + 22);
+    ctx.quadraticCurveTo(o.x + o.w * 0.4, y - 8, o.x + o.w * 0.7, y + 6);
+    ctx.lineTo(o.x + o.w - 6, y + 34);
+    ctx.lineTo(o.x + o.w, GROUND_Y);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#a9a9b5';
+    ctx.beginPath();
+    ctx.moveTo(o.x + 16, y + 30);
+    ctx.quadraticCurveTo(o.x + o.w * 0.45, y + 4, o.x + o.w * 0.68, y + 14);
+    ctx.lineTo(o.x + o.w * 0.5, y + 44);
+    ctx.closePath(); ctx.fill();
+  } else {
+    ctx.fillStyle = '#8a5a2b';
+    ctx.beginPath();
+    ctx.roundRect(o.x, y, o.w, o.h, 18);
+    ctx.fill();
+    ctx.fillStyle = '#6e451f';
+    ctx.beginPath(); ctx.roundRect(o.x, y, o.w, 16, 8); ctx.fill();
+    ctx.fillStyle = '#c89a5e';
+    ctx.beginPath(); ctx.ellipse(o.x + o.w, y + o.h / 2, 8, o.h / 2 - 4, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#a87c42';
+    ctx.beginPath(); ctx.ellipse(o.x + o.w, y + o.h / 2, 4, o.h / 2 - 10, 0, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+function drawHUD() {
+  // Map pill — current map out of 3 (top-left, above the score pill).
+  ctx.fillStyle = 'rgba(25,20,25,0.55)';
+  ctx.beginPath(); ctx.roundRect(36, 30, 470, 92, 20); ctx.fill();
+  ctx.fillStyle = '#7ec8f7';
+  ctx.font = '700 48px "JetBrains Mono", monospace';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('MAP ' + (state.stage + 1) + '/3', 62, 80);
+  ctx.fillStyle = '#fff';
+  ctx.font = '700 30px "JetBrains Mono", monospace';
+  ctx.fillText(STAGES[state.stage].name, 268, 82);
+
+  // Top bar (score pill).
+  ctx.fillStyle = 'rgba(25,20,25,0.55)';
+  ctx.beginPath(); ctx.roundRect(36, 240, 640, 92, 20); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.font = '700 44px "JetBrains Mono", monospace';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('SCORE ' + state.score, 62, 288);
+  ctx.fillStyle = '#ffd94d';
+  ctx.fillText('ACORNS ' + state.acorns, 430, 288);
+
+  // Timer pill.
+  const tw = 300;
+  ctx.fillStyle = state.timeLeft <= 10 ? '#e23b3b' : 'rgba(25,20,25,0.55)';
+  ctx.beginPath(); ctx.roundRect(W - 36 - tw, 30, tw, 92, 20); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.font = '700 52px "JetBrains Mono", monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText(Math.ceil(state.timeLeft) + 's', W - 36 - tw / 2, 80);
+  ctx.textAlign = 'left';
+
+  // Timer bar.
+  ctx.fillStyle = 'rgba(255,255,255,0.35)';
+  ctx.beginPath(); ctx.roundRect(36, 350, 640, 14, 7); ctx.fill();
+  ctx.fillStyle = '#ffd94d';
+  ctx.beginPath(); ctx.roundRect(36, 350, 640 * (state.timeLeft / MAP_SECONDS), 14, 7); ctx.fill();
+
+  // Hint.
+  ctx.fillStyle = 'rgba(25,20,25,0.5)';
+  ctx.font = '700 30px "JetBrains Mono", monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('SPACE or CLICK to jump  •  grab acorns  •  dodge rocks & logs  •  survive 60s per map, clear all 3!', W / 2, 1024);
+  ctx.textAlign = 'left';
+}
+
+function drawOverlay() {
+  ctx.fillStyle = 'rgba(25,20,25,0.45)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  if (state.mode === 'ready') {
+    ctx.fillStyle = '#fff';
+    ctx.font = '700 120px "JetBrains Mono", monospace';
+    ctx.fillText('ACORN RUSH', W / 2, 380);
+    ctx.fillStyle = '#ffd94d';
+    ctx.font = '700 46px "JetBrains Mono", monospace';
+    ctx.fillText('one prompt  →  one game', W / 2, 470);
+    ctx.fillStyle = '#fff';
+    ctx.font = '400 38px "JetBrains Mono", monospace';
+    ctx.fillText('A squirrel dashes through 3 maps. Jump the rocks,', W / 2, 580);
+    ctx.fillText('grab the acorns. Survive 60s per map — each map is', W / 2, 632);
+    ctx.fillText('faster than the last. Can you clear all 3?', W / 2, 684);
+    ctx.fillStyle = '#7ec8f7';
+    ctx.font = '700 44px "JetBrains Mono", monospace';
+    ctx.fillText('press SPACE or CLICK to start', W / 2, 740);
+  } else if (state.mode === 'over') {
+    ctx.fillStyle = '#fff';
+    ctx.font = '700 110px "JetBrains Mono", monospace';
+    ctx.fillText(state.cleared ? 'FULL CLEAR!' : 'SQUIRREL DOWN!', W / 2, 380);
+    ctx.fillStyle = '#ffd94d';
+    ctx.font = '700 64px "JetBrains Mono", monospace';
+    ctx.fillText('SCORE ' + state.score + '   •   ACORNS ' + state.acorns, W / 2, 500);
+    ctx.fillStyle = '#fff';
+    ctx.font = '400 38px "JetBrains Mono", monospace';
+    ctx.fillText(state.cleared ? 'You cleared all 3 maps!' : 'You reached MAP ' + (state.stage + 1) + ' of 3.', W / 2, 580);
+    ctx.fillText('Made from one prompt by an AI agent.', W / 2, 640);
+    ctx.fillStyle = '#7ec8f7';
+    ctx.font = '700 44px "JetBrains Mono", monospace';
+    ctx.fillText('press SPACE or CLICK to run it back', W / 2, 710);
+  }
+  ctx.textAlign = 'left';
+}
+
+function frame(now) {
+  // Clamp dt to [0, 0.05]: a tab switch or a stray rAF timestamp must never
+  // rewind the clock or fast-forward the run.
+  const dt = Math.min(0.05, Math.max(0, (now - frame.last) / 1000 || 0.016));
+  frame.last = now;
+  // Clouds drift always.
+  for (const c of clouds) {
+    c.x -= (12 + c.s) * dt;
+    if (c.x < -180) { c.x = W + 120; c.y = 90 + Math.random() * 200; }
+  }
+  update(dt);
+  drawBackground();
+  for (const a of acornList) drawAcorn(a);
+  for (const o of obstacles) drawObstacle(o);
+  drawSquirrel();
+  drawHUD();
+  drawBanner();
+  if (state.mode !== 'playing') drawOverlay();
+  requestAnimationFrame(frame);
+}
+frame.last = performance.now();
+
+// Seed scenery.
+for (let i = 0; i < 6; i++) {
+  clouds.push({ x: Math.random() * W, y: 90 + Math.random() * 220, s: Math.random() * 14 });
+}
+for (let x = 0; x <= W; x += 160) {
+  hills.push({ x, y: 700 + Math.sin(x / 260) * 55 + Math.random() * 20 });
+}
+if (DEMO) reset();
+
+// Start the render loop, then report loading finished once the first frame
+// has actually been drawn. (Note: the original make.fun build never made
+// the initial requestAnimationFrame call; it is added here so the game
+// boots standalone, as CrazyGames QA requires.)
+requestAnimationFrame((now) => { frame(now); CG.loadingStop(); });
+
+addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); jump(); }
+});
+addEventListener('pointerdown', jump);
+</script>
+</body>
+</html>
