@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ký xác thực AgentQuest</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#0b1026;color:#f5f0dc;margin:0;padding:20px;line-height:1.5}
+  h1{font-size:20px;color:#d4af37}
+  .box{background:#141b3d;border:1px solid #d4af37;border-radius:10px;padding:14px;margin:14px 0;word-break:break-word;white-space:pre-wrap}
+  button{background:#d4af37;color:#0b1026;border:0;border-radius:10px;padding:14px 18px;font-size:16px;font-weight:700;width:100%}
+  button:disabled{opacity:.5}
+  .warn{color:#ff9d9d}.ok{color:#9dffb0}.small{font-size:13px;color:#b9c0e8}
+  textarea{width:100%;height:90px;background:#0b1026;color:#f5f0dc;border:1px solid #556;border-radius:8px;padding:10px;box-sizing:border-box}
+</style>
+</head>
+<body>
+<h1>Ký xác thực sở hữu badge AgentQuest</h1>
+<p>Trang này chỉ ký <b>thông điệp xác thực</b> (personal_sign). Không chuyển tiền, không cấp quyền cho ví.</p>
+<p class="small">Ví cần ký: <b>0x56690837CcF14A7D9C78DC93ddA2F16157F84B8e</b> · Badge token <b>1742</b></p>
+<div class="small">Thông điệp sẽ ký:</div>
+<div class="box" id="msg">(đang tải…)</div>
+<button id="signBtn">Kết nối ví &amp; ký</button>
+<p id="status"></p>
+<div id="result" style="display:none">
+  <div class="small">Chữ ký (sao chép và dán vào chat Muse):</div>
+  <textarea id="sig" readonly></textarea>
+  <button id="copyBtn" style="margin-top:10px">Sao chép chữ ký</button>
+</div>
+<script>
+(function(){
+  var EXPECTED = "0x56690837ccf14a7d9c78dc93dda2f16157f84b8e";
+  function b64urlDecode(s){
+    s = s.replace(/-/g,"+").replace(/_/g,"/");
+    while (s.length % 4) s += "=";
+    var bin = atob(s), bytes = new Uint8Array(bin.length);
+    for (var i=0;i<bin.length;i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder("utf-8").decode(bytes);
+  }
+  function toHex(str){
+    var bytes = new TextEncoder().encode(str), out = "0x";
+    for (var i=0;i<bytes.length;i++) out += bytes[i].toString(16).padStart(2,"0");
+    return out;
+  }
+  var msg = "";
+  try {
+    var h = location.hash.replace(/^#/,"");
+    var params = new URLSearchParams(h);
+    msg = b64urlDecode(params.get("m") || "");
+  } catch(e) { msg = ""; }
+  var msgEl = document.getElementById("msg");
+  var statusEl = document.getElementById("status");
+  var btn = document.getElementById("signBtn");
+  if (!msg) {
+    msgEl.textContent = "Thiếu thông điệp trong liên kết. Hãy mở đúng liên kết Tora168 gửi.";
+    btn.disabled = true;
+    return;
+  }
+  msgEl.textContent = msg;
+  btn.addEventListener("click", async function(){
+    statusEl.textContent = "";
+    statusEl.className = "";
+    if (!window.ethereum) {
+      statusEl.textContent = "Không thấy ví trong trình duyệt này. Hãy mở trang trong trình duyệt dApp của app Binance.";
+      statusEl.className = "warn";
+      return;
+    }
+    try {
+      btn.disabled = true;
+      statusEl.textContent = "Đang kết nối ví…";
+      var accounts = await window.ethereum.request({method:"eth_requestAccounts"});
+      var acct = (accounts && accounts[0] || "").toLowerCase();
+      if (acct !== EXPECTED) {
+        statusEl.textContent = "Ví đang kết nối (" + acct + ") không phải ví giữ badge. Hãy chuyển sang ví 0x5669…f84B8e rồi thử lại.";
+        statusEl.className = "warn";
+        btn.disabled = false;
+        return;
+      }
+      statusEl.textContent = "Đang chờ anh xác nhận ký trong ví…";
+      var sig = await window.ethereum.request({method:"personal_sign", params:[toHex(msg), acct]});
+      document.getElementById("sig").value = sig;
+      document.getElementById("result").style.display = "block";
+      statusEl.textContent = "Ký xong. Sao chép chữ ký và dán vào chat Muse.";
+      statusEl.className = "ok";
+    } catch(e) {
+      statusEl.textContent = "Chưa ký được: " + (e && e.message ? e.message : e);
+      statusEl.className = "warn";
+      btn.disabled = false;
+    }
+  });
+  document.getElementById("copyBtn").addEventListener("click", function(){
+    var ta = document.getElementById("sig");
+    ta.select();
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(ta.value).then(function(){
+        statusEl.textContent = "Đã sao chép. Dán vào chat Muse nhé.";
+        statusEl.className = "ok";
+      }, function(){ document.execCommand("copy"); });
+    } else {
+      document.execCommand("copy");
+      statusEl.textContent = "Đã sao chép. Dán vào chat Muse nhé.";
+      statusEl.className = "ok";
+    }
+  });
+})();
+</script>
+</body>
+</html>
