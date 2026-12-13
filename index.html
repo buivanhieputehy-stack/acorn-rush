@@ -101,8 +101,8 @@ const CG = {
   // already stopped). Never during gameplay. The SDK itself enforces the
   // max-1-per-3-minutes frequency and, in Basic Launch / adblock / unfilled
   // cases, returns adError, which we handle by simply doing nothing: the
-  // game-over screen stays fully usable. This game has no audio, so there
-  // is nothing to mute/unmute around the ad.
+  // game-over screen stays fully usable. Music already ducks to menu
+  // level on the game-over screen, before any ad could start.
   requestMidgameAd() {
     if (!this.ready) return;
     try {
@@ -202,6 +202,152 @@ let hills = [];
 let spawnTimer = 0;
 let acornTimer = 0;
 
+
+// ---------- audio: procedural music + SFX (Web Audio, no files) ----------
+// Three original loops composed in code, one per map, so the game stays a
+// single self-contained file with no audio assets and no licensing issues:
+//   Map 1 Green Meadow  — bright C-major bounce (square lead, 116 BPM)
+//   Map 2 Autumn Forest — warm G-major folk tune (triangle lead, 122 BPM)
+//   Map 3 Dusk Peaks    — dreamy A-minor night piece (sine lead + echo,
+//                         no hats, sparse bass, 104 BPM)
+// The track switches cleanly at the next bar when the map changes.
+// AudioContext is created on the first tap/keypress (browser autoplay
+// policy); demo mode stays silent.
+const AudioSys = {
+  ctx: null, master: null, musicGain: null, sfxGain: null,
+  echoIn: null, echoWet: null,
+  muted: false, step: 0, nextTime: 0, timer: null, acornFlip: false,
+  trackStage: 0, // map whose track is currently playing
+  TRACKS: [
+    { bpm: 116, lead: 'square', vol: 0.11, hat: 1, fifth: 1, echo: 0,
+      roots: [48,43,45,41,48,43,45,41], // C G Am F
+      mel: [76,79,81,79,76,74,72,74, 74,79,83,81,79,76,74,0,
+            76,81,84,83,81,79,76,79, 81,77,81,84,83,81,79,76,
+            76,79,81,79,84,83,81,79, 83,81,79,76,74,76,79,83,
+            84,83,81,79,81,76,74,76, 77,81,79,76,74,0,72,0] },
+    { bpm: 122, lead: 'triangle', vol: 0.17, hat: 1, fifth: 1, echo: 0,
+      roots: [43,48,40,50,43,48,45,50], // G C Em D / G C Am D
+      mel: [71,74,76,74,71,69,67,69, 76,74,72,74,76,79,76,74,
+            76,79,83,81,79,76,74,76, 78,76,74,76,78,81,78,76,
+            74,76,79,76,74,71,74,76, 72,74,76,79,81,79,76,74,
+            69,72,76,74,72,69,71,72, 74,78,81,78,76,74,71,0] },
+    { bpm: 104, lead: 'sine', vol: 0.20, hat: 0, fifth: 0, echo: 0.32,
+      roots: [45,41,48,43,45,41,48,43], // Am F C G
+      mel: [69,0,72,0,76,0,74,72, 69,0,65,0,69,0,72,0,
+            67,0,72,0,76,0,74,0,  71,0,74,0,79,0,78,76,
+            76,0,72,0,69,0,71,72, 77,0,76,74,72,0,69,0,
+            76,0,79,0,76,0,74,72, 71,0,74,0,72,0,69,0] },
+  ],
+  ensure() {
+    if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume(); return; }
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      this.ctx = new AC();
+      this.master = this.ctx.createGain();
+      this.master.gain.value = this.muted ? 0 : 0.9;
+      this.master.connect(this.ctx.destination);
+      this.musicGain = this.ctx.createGain(); this.musicGain.gain.value = 0.5;
+      const lp = this.ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 2600;
+      this.musicGain.connect(lp); lp.connect(this.master);
+      // Echo send (map 3 night piece); wet level set per track.
+      this.echoIn = this.ctx.createGain(); this.echoIn.gain.value = 1;
+      const delay = this.ctx.createDelay(1); delay.delayTime.value = 0.29;
+      const fb = this.ctx.createGain(); fb.gain.value = 0.35;
+      this.echoWet = this.ctx.createGain(); this.echoWet.gain.value = 0;
+      this.echoIn.connect(delay); delay.connect(fb); fb.connect(delay);
+      delay.connect(this.echoWet); this.echoWet.connect(this.musicGain);
+      this.sfxGain = this.ctx.createGain(); this.sfxGain.gain.value = 0.9;
+      this.sfxGain.connect(this.master);
+      this.step = 0; this.trackStage = state.stage;
+      this.nextTime = this.ctx.currentTime + 0.06;
+      this.timer = setInterval(() => this.schedule(), 25);
+    } catch (e) { this.ctx = null; }
+  },
+  freq(m) { return 440 * Math.pow(2, (m - 69) / 12); },
+  tone(dest, type, midi, t, dur, vol, slideTo, echo) {
+    const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+    o.type = type; o.frequency.setValueAtTime(this.freq(midi), t);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(this.freq(slideTo), t + dur);
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(vol, t + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(g); g.connect(dest);
+    if (echo && this.echoIn) g.connect(this.echoIn);
+    o.start(t); o.stop(t + dur + 0.05);
+  },
+  hat(t) {
+    const len = Math.floor(this.ctx.sampleRate * 0.03);
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = this.ctx.createBufferSource(); src.buffer = buf;
+    const hp = this.ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 6500;
+    const g = this.ctx.createGain(); g.gain.value = 0.05;
+    src.connect(hp); hp.connect(g); g.connect(this.musicGain); src.start(t);
+  },
+  schedule() {
+    if (!this.ctx) return;
+    while (this.nextTime < this.ctx.currentTime + 0.12) {
+      // Switch to the new map's track cleanly at a bar boundary.
+      if (this.step % 8 === 0 && state.stage !== this.trackStage) {
+        this.trackStage = state.stage;
+        this.step = 0;
+        this.echoWet.gain.setTargetAtTime(this.TRACKS[this.trackStage].echo, this.nextTime, 0.1);
+      }
+      const tr = this.TRACKS[this.trackStage];
+      const stepDur = 60 / tr.bpm / 2; // eighth notes
+      const s = this.step % 64, bar = Math.floor(s / 8), beat = s % 8, t = this.nextTime;
+      const mel = tr.mel[s];
+      if (mel) this.tone(this.musicGain, tr.lead, mel, t, stepDur * (tr.echo ? 1.9 : 0.92), tr.vol, 0, tr.echo > 0);
+      const root = tr.roots[bar];
+      if (beat === 0 || beat === 4) this.tone(this.musicGain, 'triangle', root, t, stepDur * 1.8, 0.20);
+      if (tr.fifth && (beat === 3 || beat === 6)) this.tone(this.musicGain, 'triangle', root + 7, t, stepDur * 0.9, 0.13);
+      if (tr.hat && beat % 2 === 1) this.hat(t);
+      this.step++; this.nextTime += stepDur;
+    }
+  },
+  setLevel(v) { // music loudness: full in play, softer on menus
+    if (!this.ctx) return;
+    this.musicGain.gain.setTargetAtTime(v, this.ctx.currentTime, 0.15);
+  },
+  toggleMute() {
+    this.muted = !this.muted;
+    try { localStorage.setItem('acornRushMuted', this.muted ? '1' : '0'); } catch (e) {}
+    if (this.ctx) this.master.gain.setTargetAtTime(this.muted ? 0 : 0.9, this.ctx.currentTime, 0.03);
+    else if (!this.muted) this.ensure();
+  },
+  // --- SFX ---
+  sfxAcorn() { // bright ding when an acorn is collected
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    const base = this.acornFlip ? 88 : 84; this.acornFlip = !this.acornFlip; // E6 / C6 alternate
+    this.tone(this.sfxGain, 'sine', base, t, 0.16, 0.22);
+    this.tone(this.sfxGain, 'sine', base + 7, t + 0.055, 0.20, 0.18);
+  },
+  sfxJump() {
+    if (!this.ctx) return;
+    this.tone(this.sfxGain, 'square', 62, this.ctx.currentTime, 0.14, 0.05, 74);
+  },
+  sfxCrash() {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    this.tone(this.sfxGain, 'sawtooth', 55, t, 0.45, 0.16, 36);
+    this.tone(this.sfxGain, 'triangle', 43, t, 0.4, 0.20, 31);
+  },
+  sfxStage() {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    [72, 76, 79, 84].forEach((m, i) => this.tone(this.sfxGain, 'triangle', m, t + i * 0.09, 0.22, 0.16));
+  },
+  sfxClear() {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    [72, 76, 79, 84, 79, 84, 88].forEach((m, i) => this.tone(this.sfxGain, 'triangle', m, t + i * 0.11, 0.3, 0.17));
+  },
+};
+try { AudioSys.muted = localStorage.getItem('acornRushMuted') === '1'; } catch (e) {}
+
 function reset() {
   state.mode = 'playing';
   state.t = 0; state.stage = 0; state.stageT = 0; state.timeLeft = MAP_SECONDS;
@@ -211,6 +357,7 @@ function reset() {
   squirrel.y = GROUND_Y; squirrel.vy = 0; squirrel.onGround = true;
   obstacles = []; acornList = []; spawnTimer = 3.0; acornTimer = 0.4; // warm-up: ~3s of free running (acorns only) before the first obstacle spawns
   CG.gameplayStart(); // player entered a playable state (also ends initial-download measurement)
+  AudioSys.setLevel(0.5); // background music at full level while playing
 }
 
 // Survived the current map: move to the next scene. The field is cleared
@@ -227,6 +374,7 @@ function advanceStage() {
   obstacles = [];
   spawnTimer = 0.9; // grace beat before the denser map starts spawning
   CG.happytime();   // a milestone moment, not a break
+  AudioSys.sfxStage();
 }
 
 // The run truly ends here — and only here: a crash, or clearing map 3.
@@ -235,14 +383,18 @@ function onGameOver(cleared) {
   state.mode = 'over';
   state.cleared = !!cleared;
   state.best = Math.max(state.best, state.score);
+  if (state.cleared) AudioSys.sfxClear(); else AudioSys.sfxCrash();
+  AudioSys.setLevel(0.22); // music softens on the game-over screen
   CG.gameplayStop();       // every game break must report gameplayStop
   CG.requestMidgameAd();   // natural break only; SDK enforces frequency, errors are no-ops
 }
 
 function jump() {
+  AudioSys.ensure(); // first tap/keypress unlocks audio (autoplay policy)
   if (state.mode === 'ready') { reset(); return; }
   if (state.mode === 'over') { reset(); return; }
   if (squirrel.onGround) {
+    AudioSys.sfxJump();
     squirrel.vy = -1250;
     squirrel.onGround = false;
     squirrel.squash = -0.18;
@@ -351,7 +503,7 @@ function update(dt) {
     const ay = a.y + Math.sin(a.bob) * 8;
     if (!a.taken && sx < a.x + 34 && sx + sw > a.x - 34 &&
         sy < ay + 34 && sy + sh > ay - 34) {
-      a.taken = true; state.acorns++;
+      a.taken = true; state.acorns++; AudioSys.sfxAcorn();
     }
   }
 
@@ -637,6 +789,14 @@ function drawHUD() {
   ctx.fillStyle = '#ffd94d';
   ctx.beginPath(); ctx.roundRect(36, 350, 640 * (state.timeLeft / MAP_SECONDS), 14, 7); ctx.fill();
 
+  // Sound toggle (tap target handled in the pointerdown listener).
+  ctx.fillStyle = 'rgba(25,20,25,0.55)';
+  ctx.beginPath(); ctx.roundRect(W - 128, 140, 92, 92, 20); ctx.fill();
+  ctx.font = '44px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(AudioSys.muted ? '\uD83D\uDD07' : '\uD83D\uDD0A', W - 82, 188);
+  ctx.textAlign = 'left';
+
   // Hint.
   ctx.fillStyle = 'rgba(25,20,25,0.5)';
   ctx.font = '700 30px "JetBrains Mono", monospace';
@@ -721,8 +881,15 @@ requestAnimationFrame((now) => { frame(now); CG.loadingStop(); });
 
 addEventListener('keydown', (e) => {
   if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); jump(); }
+  if (e.code === 'KeyM') AudioSys.toggleMute();
 });
-addEventListener('pointerdown', jump);
+addEventListener('pointerdown', (e) => {
+  const r = canvas.getBoundingClientRect();
+  const cx = (e.clientX - r.left) * W / r.width;
+  const cy = (e.clientY - r.top) * H / r.height;
+  if (cx > W - 140 && cx < W - 24 && cy > 128 && cy < 244) { AudioSys.toggleMute(); return; }
+  jump();
+});
 </script>
 </body>
 </html>
